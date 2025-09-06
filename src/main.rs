@@ -4,7 +4,7 @@ use crate::{config::*, data::*};
 
 use std::collections::HashMap as StdHashMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use bindings::region::{DbConnection, DbUpdate, EnemyType, SubscriptionHandle};
 use bindings::sdk::{DbContext, IntoQueries, SubscriptionHandle as SdkSubscriptionHandle};
 use hashbrown::{HashMap, HashSet};
@@ -14,6 +14,8 @@ use tokio::sync::{mpsc::{unbounded_channel, UnboundedReceiver}, watch::{channel,
 use tokio::task::JoinHandle;
 use tokio::time::sleep;
 use tracing::{error, info};
+use axum::{Router, routing::get, extract::Path, response::Json, http::StatusCode};
+use std::sync::RwLock;
 
 #[derive(Debug, Clone, Copy)]
 enum DungeonState { Open, Cleared(u64), Closed(u64) }
@@ -27,6 +29,15 @@ struct Dungeon {
     boss: BossState,
 }
 type DungeonMap = HashMap<u64, Dungeon>;
+
+#[derive(Clone)]
+struct AppState {
+    // latest snapshot of dungeons
+    snapshot: Arc<RwLock<DungeonMap>>,
+    entity_name: StdHashMap<u64, String>,
+    // per-dungeon recent contributions (most-recent-first), each entry is a Value::Array of contributions
+    contrib_cache: Arc<RwLock<StdHashMap<u64, Vec<Value>>>>,
+}
 
 impl DungeonState {
     pub fn title(&self, active: bool, boss: bool) -> String {
@@ -82,6 +93,16 @@ impl Message {
     pub fn as_json(&self) -> Value {
         match self.description {
             Some(ref d) =>
+                json!({"title": self.title, "description": d}),
+            None =>
+                json!({"title": self.title})
+        }
+    }
+
+    /// JSON used for posting to the webhook (includes color)
+    pub fn as_webhook_json(&self) -> Value {
+        match self.description {
+            Some(ref d) =>
                 json!({"title": self.title, "description": d, "color": self.color}),
             None =>
                 json!({"title": self.title, "color": self.color})
@@ -121,9 +142,92 @@ async fn main() {
     };
 
     let (tx_post, rx_post) = channel(Default::default());
-    let (exec, _, _, _) = spawn_threads(&ctx, rx, tx_post, rx_post, config.webhook_url(), config.entity_name());
 
-    let _ = exec.await;
+    // shared snapshot for the HTTP server
+    let snapshot: Arc<RwLock<DungeonMap>> = Arc::new(RwLock::new(HashMap::new()));
+    let contrib_cache: Arc<RwLock<StdHashMap<u64, Vec<Value>>>> = Arc::new(RwLock::new(StdHashMap::new()));
+    let app_state = AppState { snapshot: snapshot.clone(), entity_name: config.entity_name(), contrib_cache: contrib_cache.clone() };
+
+    let (exec, _, _, _) = spawn_threads(&ctx, rx, tx_post, rx_post.clone(), config.webhook_url(), app_state.entity_name.clone());
+
+    // spawn HTTP server
+    let app = Router::new()
+        .route("/dungeondetails", get(list_dungeons))
+        .route("/dungeondetails/:id", get(get_dungeon))
+        .route("/dungeondetails/:id/contrib", get(get_contribs))
+        .with_state(app_state.clone());
+
+    let server = tokio::spawn(async move {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:3030").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        info!("starting http server on {}", addr);
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    // forward snapshots from poster receiver to shared state
+    let snapshot_task = tokio::spawn(async move {
+        let mut rx = rx_post;
+        while let Ok(()) = rx.changed().await {
+            let map = rx.borrow().clone();
+            // update snapshot
+            if let Ok(mut guard) = snapshot.write() {
+                *guard = map.clone();
+            }
+
+            // also update contrib cache: for each dungeon, if boss is Dead, push the contributions
+            // as an object with a timestamp and the contributions array
+            if let Ok(mut cache) = contrib_cache.write() {
+                for (id, d) in map.iter() {
+                    if let BossState::Dead(ref vec) = d.boss {
+                        // parse each string into either structured object (player, percent) or raw string
+                        let mut arr = Vec::new();
+                        for s in vec.iter() {
+                            let parts: Vec<&str> = s.split('`').collect();
+                            if parts.len() >= 4 {
+                                let name = parts[1].to_string();
+                                let pct_str = parts[3].trim_end_matches('%').to_string();
+                                if let Ok(pct) = pct_str.parse::<f32>() {
+                                    let mut m = serde_json::Map::new();
+                                    m.insert("player".to_string(), json!(name));
+                                    m.insert("percent".to_string(), json!(pct));
+                                    arr.push(Value::Object(m));
+                                    continue;
+                                }
+                            }
+                            arr.push(Value::String(s.clone()));
+                        }
+
+                        let entry = cache.entry(*id).or_insert_with(Vec::new);
+
+                        // build contributions Value and only insert if it differs from the most-recent
+                        let new_contribs = Value::Array(arr);
+                        let should_insert = entry.first().map_or(true, |v| {
+                            match v {
+                                Value::Object(m) => m.get("contributions").map_or(true, |c| *c != new_contribs),
+                                _ => true,
+                            }
+                        });
+
+                        if should_insert {
+                            // timestamp in milliseconds since UNIX_EPOCH
+                            let ts = SystemTime::now().duration_since(UNIX_EPOCH)
+                                .map(|d| d.as_millis() as u64)
+                                .unwrap_or(0);
+
+                            let mut obj = serde_json::Map::new();
+                            obj.insert("ts".to_string(), json!(ts));
+                            obj.insert("contributions".to_string(), new_contribs.clone());
+
+                            entry.insert(0, Value::Object(obj));
+                            if entry.len() > 5 { entry.pop(); }
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    let _ = tokio::try_join!(exec, server, snapshot_task);
 }
 
 async fn post(mut rx: Receiver<DungeonMap>, webhook_url: String, entity_name: StdHashMap<u64, String>) {
@@ -141,7 +245,7 @@ async fn post(mut rx: Receiver<DungeonMap>, webhook_url: String, entity_name: St
             let msg = Message::for_dungeon(name, dungeon);
 
             if last.get(id).is_none_or(|m| *m != msg) {
-                post.push(msg.as_json());
+                post.push(msg.as_webhook_json());
                 last.insert(*id, msg);
             }
         }
@@ -173,6 +277,100 @@ async fn post(mut rx: Receiver<DungeonMap>, webhook_url: String, entity_name: St
             _ => {}
         }
     }
+}
+
+async fn list_dungeons(axum::extract::State(state): axum::extract::State<AppState>) -> Json<Value> {
+    let guard = state.snapshot.read().unwrap();
+    let mut list = serde_json::Map::new();
+    for (id, d) in guard.iter() {
+        let name = state.entity_name.get(id).map_or("Dungeon".to_string(), |n| n.clone());
+        let msg = Message::for_dungeon(name, d);
+        match msg.as_json() {
+            Value::Object(mut m) => { m.remove("color"); list.insert(id.to_string(), Value::Object(m)); }
+            other => { list.insert(id.to_string(), other); }
+        }
+    }
+    Json(Value::Object(list))
+}
+
+async fn get_dungeon(Path(id): Path<u64>, axum::extract::State(state): axum::extract::State<AppState>) -> (StatusCode, Json<Value>) {
+    let guard = state.snapshot.read().unwrap();
+    if let Some(d) = guard.get(&id) {
+        let name = state.entity_name.get(&id).map_or("Dungeon".to_string(), |n| n.clone());
+        let msg = Message::for_dungeon(name, d);
+
+        // take the embed/message object and add a separate `players` array and a `state` object for this endpoint
+        let mut obj = match msg.as_json() {
+            Value::Object(m) => m,
+            _ => serde_json::Map::new(),
+        };
+
+        // players list
+        let players = d.players.iter().cloned().collect::<Vec<String>>();
+        obj.insert("players".to_string(), Value::Array(players.into_iter().map(Value::String).collect()));
+
+        // state object: kind, optional ts, title, color
+        let boss_flag = matches!(&d.boss, BossState::Alive(_, true));
+        let active = !d.players.is_empty();
+        let mut state_map = serde_json::Map::new();
+        match d.state {
+            DungeonState::Open => {
+                state_map.insert("kind".to_string(), json!("Open"));
+            }
+            DungeonState::Cleared(ts) => {
+                state_map.insert("kind".to_string(), json!("Cleared"));
+                state_map.insert("ts".to_string(), json!(ts));
+            }
+            DungeonState::Closed(ts) => {
+                state_map.insert("kind".to_string(), json!("Closed"));
+                state_map.insert("ts".to_string(), json!(ts));
+            }
+        }
+    state_map.insert("title".to_string(), json!(d.state.title(active, boss_flag)));
+        obj.insert("state".to_string(), Value::Object(state_map));
+
+    // contributions: try to parse structured player -> percent from BossState::Dead
+        let mut contrib_arr = Vec::new();
+        match &d.boss {
+            BossState::Dead(vec) => {
+                for s in vec.iter() {
+                    // expected format: - `Name`: `12.3%`
+                    // try to extract the two backtick-wrapped segments
+                    let parts: Vec<&str> = s.split('`').collect();
+                            if parts.len() >= 4 {
+                        let name = parts[1].to_string();
+                        let pct_str = parts[3].trim_end_matches('%').to_string();
+                        // try parse float
+                        if let Ok(pct) = pct_str.parse::<f32>() {
+                            let mut m = serde_json::Map::new();
+                            m.insert("player".to_string(), json!(name));
+                                    m.insert("percent".to_string(), json!(pct));
+                            contrib_arr.push(Value::Object(m));
+                            continue;
+                        }
+                    }
+                    // fallback to raw string
+                    contrib_arr.push(Value::String(s.clone()));
+                }
+            }
+            _ => {}
+        }
+        obj.insert("contributions".to_string(), Value::Array(contrib_arr));
+
+        (StatusCode::OK, Json(Value::Object(obj)))
+    } else {
+        (StatusCode::NOT_FOUND, Json(json!({"error": "not found"})))
+    }
+}
+
+async fn get_contribs(Path(id): Path<u64>, axum::extract::State(state): axum::extract::State<AppState>) -> (StatusCode, Json<Value>) {
+    // return the last up to 5 contribution snapshots for the given dungeon id
+    if let Ok(cache) = state.contrib_cache.read() {
+        if let Some(list) = cache.get(&id) {
+            return (StatusCode::OK, Json(Value::Array(list.clone())));
+        }
+    }
+    (StatusCode::NOT_FOUND, Json(json!({"error": "not found"})))
 }
 
 async fn consume(ctx: Arc<DbConnection>, mut rx: UnboundedReceiver<DbUpdate>, tx: Sender<DungeonMap>) {

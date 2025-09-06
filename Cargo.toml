@@ -5,7 +5,9 @@ edition = "2024"
 
 [dependencies]
 bindings = { git = "https://github.com/vis-eyth/bitcraft-bindings", rev = "0ca7793311a701256f4d6bc0e086a3d35beb5db1" }
-tokio = { version = "1.47.1", features = ["rt", "signal", "sync", "macros"] }
+tokio = { version = "1.47.1", features = ["rt", "signal", "sync", "macros", "net"] }
+axum = "0.7"
+hyper = "1.7"
 reqwest = { version = "0.12.22", features = ["native-tls"] }
 anyhow = "1.0.99"
 hashbrown = "0.16.0"
