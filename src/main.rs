@@ -4,6 +4,7 @@ use crate::{config::*, data::*};
 
 use std::collections::HashMap as StdHashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use bindings::region::{DbConnection, DbUpdate, EnemyType, SubscriptionHandle};
 use bindings::sdk::{DbContext, IntoQueries, SubscriptionHandle as SdkSubscriptionHandle};
@@ -11,6 +12,7 @@ use hashbrown::{HashMap, HashSet};
 use itertools::Itertools;
 use serde_json::{json, Value};
 use tokio::sync::{mpsc::{unbounded_channel, UnboundedReceiver}, watch::{channel, Receiver, Sender}};
+use tokio::time::timeout;
 use tokio::task::JoinHandle;
 use tokio::time::sleep;
 use tracing::{error, info};
@@ -126,21 +128,6 @@ async fn main() {
         Ok(c) => c,
     };
 
-    let (tx, rx) = unbounded_channel();
-    let ctx = match DbConnection::builder()
-        .configure(&config)
-        .with_channel(tx)
-        .with_light_mode(true)
-        .on_connect(|_, _, _| info!("connected!"))
-        .on_disconnect(|_, _| info!("disconnected!"))
-        .build() {
-        Ok(c) => Arc::new(c),
-        Err(e) => {
-            error!("failed to build db connection: {:#?}", e);
-            return
-        }
-    };
-
     let (tx_post, rx_post) = channel(Default::default());
 
     // shared snapshot for the HTTP server
@@ -148,7 +135,13 @@ async fn main() {
     let contrib_cache: Arc<RwLock<StdHashMap<u64, Vec<Value>>>> = Arc::new(RwLock::new(StdHashMap::new()));
     let app_state = AppState { snapshot: snapshot.clone(), entity_name: config.entity_name(), contrib_cache: contrib_cache.clone() };
 
-    let (exec, _, _, _) = spawn_threads(&ctx, rx, tx_post, rx_post.clone(), config.webhook_url(), app_state.entity_name.clone());
+    // spawn the poster task once (it listens to snapshot updates via watch::Receiver)
+    let poster_handle = tokio::spawn({
+        let rx_post = rx_post.clone();
+        let webhook = config.webhook_url();
+        let entity_name = app_state.entity_name.clone();
+        async move { post(rx_post, webhook, entity_name).await }
+    });
 
     // spawn HTTP server
     let app = Router::new()
@@ -229,7 +222,85 @@ async fn main() {
         }
     });
 
-    let _ = tokio::try_join!(exec, server, snapshot_task);
+    // reconnection loop: try to build and run a DB connection; when it stops, retry with backoff
+    let shutdown_flag = Arc::new(AtomicBool::new(false));
+    // ctrl-c watcher to set shutdown flag
+    {
+        let shutdown = shutdown_flag.clone();
+        tokio::spawn(async move {
+            let _ = tokio::signal::ctrl_c().await;
+            shutdown.store(true, Ordering::SeqCst);
+        });
+    }
+
+    let mut consecutive_failures: u32 = 0;
+    let base_backoff = Duration::from_secs(1);
+    let max_backoff = Duration::from_secs(300); // 5 minutes
+
+    // run the connect/reconnect loop until shutdown
+    while !shutdown_flag.load(Ordering::SeqCst) {
+        // create a fresh channel for this connection
+        let (tx, rx) = unbounded_channel();
+
+        match DbConnection::builder()
+            .configure(&config)
+            .with_channel(tx)
+            .with_light_mode(true)
+            .on_connect(|_, _, _| info!("connected!"))
+            .on_disconnect(|_, _| info!("disconnected!"))
+            .build()
+        {
+
+            Ok(c) => {
+                let ctx = Arc::new(c);
+                // reset failure counter on successful build
+                consecutive_failures = 0;
+
+                // spawn DB exec and consumer tasks for this connection
+                let (exec, consumer) = spawn_threads(&ctx, rx, tx_post.clone());
+
+                // wait for the exec (run_async) to finish or for shutdown
+                tokio::select! {
+                    _ = exec => {
+                        info!("db exec task finished, attempting reconnect");
+                    }
+                    _ = async {
+                        while !shutdown_flag.load(Ordering::SeqCst) { tokio::time::sleep(Duration::from_millis(100)).await; }
+                    } => {
+                        info!("shutdown requested, disconnecting db connection");
+                    }
+                }
+
+                // ensure we disconnect and give other tasks a moment to finish
+                let _ = ctx.disconnect();
+                let _ = timeout(Duration::from_secs(5), consumer).await;
+
+                // increment failure count (this counts interruptions between successful running periods)
+                consecutive_failures = consecutive_failures.saturating_add(1);
+                let shift = consecutive_failures.saturating_sub(1) as u32;
+                let multiplier = if shift >= 63 { u64::MAX } else { 1u64 << shift };
+                let backoff_secs = base_backoff.as_secs().saturating_mul(multiplier);
+                let backoff = std::cmp::min(max_backoff, Duration::from_secs(backoff_secs));
+                info!("reconnect backoff: {:?}", backoff);
+                tokio::time::sleep(backoff).await;
+            }
+            Err(e) => {
+                error!("failed to build db connection: {:#?}", e);
+                consecutive_failures = consecutive_failures.saturating_add(1);
+                let shift = consecutive_failures.saturating_sub(1) as u32;
+                let multiplier = if shift >= 63 { u64::MAX } else { 1u64 << shift };
+                let backoff_secs = base_backoff.as_secs().saturating_mul(multiplier);
+                let backoff = std::cmp::min(max_backoff, Duration::from_secs(backoff_secs));
+                info!("connect backoff: {:?}", backoff);
+                tokio::time::sleep(backoff).await;
+            }
+        }
+    }
+
+    // final shutdown: wait briefly for poster/server/snapshot to finish
+    let _ = timeout(Duration::from_secs(5), poster_handle).await;
+    let _ = timeout(Duration::from_secs(5), server).await;
+    let _ = timeout(Duration::from_secs(5), snapshot_task).await;
 }
 
 async fn post(mut rx: Receiver<DungeonMap>, webhook_url: String, entity_name: StdHashMap<u64, String>) {
@@ -540,32 +611,19 @@ fn spawn_threads(
     ctx: &Arc<DbConnection>,
     rx: UnboundedReceiver<DbUpdate>,
     tx_post: Sender<DungeonMap>,
-    rx_post: Receiver<DungeonMap>,
-    webhook_url: String,
-    entity_name: StdHashMap<u64, String>,
-) -> (JoinHandle<()>, JoinHandle<()>, JoinHandle<()>, JoinHandle<()>) {(
-    // database exec
-    tokio::spawn({
-        let ctx = ctx.clone();
-        async move {
-            let _ = ctx.run_async().await;
-        }
-    }),
-    // consumer task
-    tokio::spawn({
-        let ctx = ctx.clone();
-        consume(ctx, rx, tx_post)
-    }),
-    // poster task
-    tokio::spawn({
-        post(rx_post, webhook_url, entity_name)
-    }),
-    // shutdown trigger
-    tokio::spawn({
-        let ctx = ctx.clone();
-        async move {
-            let _ = tokio::signal::ctrl_c().await;
-            let _ = ctx.disconnect();
-        }
-    }),
-)}
+) -> (JoinHandle<()>, JoinHandle<()>) {
+    (
+        // database exec (run the connection)
+        tokio::spawn({
+            let ctx = ctx.clone();
+            async move {
+                let _ = ctx.run_async().await;
+            }
+        }),
+        // consumer task that subscribes and forwards dungeon snapshots
+        tokio::spawn({
+            let ctx = ctx.clone();
+            consume(ctx, rx, tx_post)
+        }),
+    )
+}
