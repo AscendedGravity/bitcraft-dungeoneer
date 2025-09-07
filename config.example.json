@@ -5,6 +5,7 @@
 	  "576460752417259567": "Goat",
 	  "576460752417284631": "Autumn"
   },
+  "bind": "127.0.0.1:3030",
   "cluster_url": "https://bitcraft-early-access.spacetimedb.com",
   "region": "bitcraft-8",
   "token": ""

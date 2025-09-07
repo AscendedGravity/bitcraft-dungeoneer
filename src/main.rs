@@ -157,8 +157,10 @@ async fn main() {
         .route("/dungeondetails/:id/contrib", get(get_contribs))
         .with_state(app_state.clone());
 
+    // spawn HTTP server, bind address comes from configuration (defaults to 127.0.0.1:3030)
+    let bind_addr = config.bind();
     let server = tokio::spawn(async move {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:3030").await.unwrap();
+        let listener = tokio::net::TcpListener::bind(&bind_addr).await.unwrap();
         let addr = listener.local_addr().unwrap();
         info!("starting http server on {}", addr);
         axum::serve(listener, app).await.unwrap();

@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 pub struct Config {
     webhook_url: String,
     entity_name: HashMap<u64, String>,
+    // optional bind address (ip:port). If not set, default to 127.0.0.1:3030
+    bind: Option<String>,
     cluster_url: String,
     region:      String,
     token:       String,
@@ -33,6 +35,9 @@ impl Config {
 
     pub fn webhook_url(&self) -> String { self.webhook_url.clone() }
     pub fn entity_name(&self) -> HashMap<u64, String> { self.entity_name.clone() }
+    /// Returns the bind address to use for the HTTP server.
+    /// If unset in the config, returns the default 127.0.0.1:3030
+    pub fn bind(&self) -> String { self.bind.clone().unwrap_or_else(|| "127.0.0.1:3030".to_string()) }
 }
 
 pub trait Configurable {
