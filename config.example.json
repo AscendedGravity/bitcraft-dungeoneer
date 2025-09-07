@@ -1,0 +1,11 @@
+{
+  "webhook_url": "",
+  "entity_name": {
+	  "576460752417271665": "Blood",
+	  "576460752417259567": "Goat",
+	  "576460752417284631": "Autumn"
+  },
+  "cluster_url": "https://bitcraft-early-access.spacetimedb.com",
+  "region": "bitcraft-8",
+  "token": ""
+}
