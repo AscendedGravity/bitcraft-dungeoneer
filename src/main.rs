@@ -1,6 +1,7 @@
 mod config;
 mod data;
-use crate::{config::*, data::*};
+mod elapsed;
+use crate::{config::*, data::*, elapsed::*};
 
 use std::collections::HashMap as StdHashMap;
 use std::sync::Arc;
@@ -39,6 +40,8 @@ struct AppState {
     entity_name: StdHashMap<u64, String>,
     // per-dungeon recent contributions (most-recent-first), each entry is a Value::Array of contributions
     contrib_cache: Arc<RwLock<StdHashMap<u64, Vec<Value>>>>,
+    // elapsed state storage
+    elapsed_storage: Arc<ElapsedStorage>,
 }
 
 impl DungeonState {
@@ -133,7 +136,13 @@ async fn main() {
     // shared snapshot for the HTTP server
     let snapshot: Arc<RwLock<DungeonMap>> = Arc::new(RwLock::new(HashMap::new()));
     let contrib_cache: Arc<RwLock<StdHashMap<u64, Vec<Value>>>> = Arc::new(RwLock::new(StdHashMap::new()));
-    let app_state = AppState { snapshot: snapshot.clone(), entity_name: config.entity_name(), contrib_cache: contrib_cache.clone() };
+    let elapsed_storage = Arc::new(ElapsedStorage::new());
+    let app_state = AppState { 
+        snapshot: snapshot.clone(), 
+        entity_name: config.entity_name(), 
+        contrib_cache: contrib_cache.clone(),
+        elapsed_storage: elapsed_storage.clone(),
+    };
 
     // spawn the poster task once (it listens to snapshot updates via watch::Receiver)
     let poster_handle = tokio::spawn({
@@ -148,6 +157,8 @@ async fn main() {
         .route("/dungeondetails", get(list_dungeons))
         .route("/dungeondetails/:id", get(get_dungeon))
         .route("/dungeondetails/:id/contrib", get(get_contribs))
+        .route("/dungeondetails/:id/elapsed", get(get_elapsed_state))
+        .route("/dungeondetails/:id/elapsed/reconcile", axum::routing::post(reconcile_elapsed))
         .with_state(app_state.clone());
 
     // spawn HTTP server, bind address comes from configuration (defaults to 127.0.0.1:3030)
@@ -257,7 +268,7 @@ async fn main() {
                 consecutive_failures = 0;
 
                 // spawn DB exec and consumer tasks for this connection
-                let (exec, consumer) = spawn_threads(&ctx, rx, tx_post.clone());
+                let (exec, consumer) = spawn_threads(&ctx, rx, tx_post.clone(), elapsed_storage.clone());
 
                 // wait for the exec (run_async) to finish or for shutdown
                 tokio::select! {
@@ -446,7 +457,7 @@ async fn get_contribs(Path(id): Path<u64>, axum::extract::State(state): axum::ex
     (StatusCode::NOT_FOUND, Json(json!({"error": "not found"})))
 }
 
-async fn consume(ctx: Arc<DbConnection>, mut rx: UnboundedReceiver<DbUpdate>, tx: Sender<DungeonMap>) {
+async fn consume(ctx: Arc<DbConnection>, mut rx: UnboundedReceiver<DbUpdate>, tx: Sender<DungeonMap>, elapsed_storage: Arc<ElapsedStorage>) {
     let handle = subscribe(ctx.clone(), [
         "SELECT * FROM dungeon_state;",
         "SELECT p.* FROM portal_state p JOIN location_state l ON p.entity_id = l.entity_id;",
@@ -549,7 +560,50 @@ async fn consume(ctx: Arc<DbConnection>, mut rx: UnboundedReceiver<DbUpdate>, tx
             }
         }
 
-        if dirty { tx.send(dungeons.clone()).unwrap(); }
+        if dirty { 
+            // Update elapsed states for all dungeons that changed
+            update_elapsed_states(&dungeons, &elapsed_storage);
+            tx.send(dungeons.clone()).unwrap(); 
+        }
+    }
+}
+
+fn update_elapsed_states(dungeons: &DungeonMap, elapsed_storage: &ElapsedStorage) {
+    let now = current_timestamp();
+    
+    for (id, dungeon) in dungeons {
+        let players = dungeon.players.len() as i32;
+        let kind = match dungeon.state {
+            DungeonState::Open => "open",
+            DungeonState::Cleared(_) => "cleared",
+            DungeonState::Closed(_) => "closed",
+        };
+        
+        let request = ReconcileRequest {
+            players,
+            kind: kind.to_string(),
+            source_ts: Some(now),
+        };
+        
+        let prev_state = elapsed_storage.get(*id);
+        let new_state = reconcile_elapsed_state(prev_state.as_ref(), &request, now);
+        
+        // Only update if the state actually changed
+        let should_update = prev_state.as_ref().map_or(true, |prev| {
+            prev.status != new_state.status || 
+            prev.start_at != new_state.start_at ||
+            prev.stopped_at != new_state.stopped_at ||
+            prev.prev_players != new_state.prev_players ||
+            prev.kind != new_state.kind
+        });
+        
+        if should_update {
+            if let Err(e) = elapsed_storage.save(*id, new_state.clone()) {
+                tracing::error!("failed to save elapsed state for dungeon {}: {}", id, e);
+            } else {
+                tracing::info!("updated elapsed state for dungeon {}: {:?}", id, new_state);
+            }
+        }
     }
 }
 
@@ -613,6 +667,7 @@ fn spawn_threads(
     ctx: &Arc<DbConnection>,
     rx: UnboundedReceiver<DbUpdate>,
     tx_post: Sender<DungeonMap>,
+    elapsed_storage: Arc<ElapsedStorage>,
 ) -> (JoinHandle<()>, JoinHandle<()>) {
     (
         // database exec (run the connection)
@@ -625,7 +680,8 @@ fn spawn_threads(
         // consumer task that subscribes and forwards dungeon snapshots
         tokio::spawn({
             let ctx = ctx.clone();
-            consume(ctx, rx, tx_post)
+            let elapsed_storage = elapsed_storage.clone();
+            consume(ctx, rx, tx_post, elapsed_storage)
         }),
     )
 }
